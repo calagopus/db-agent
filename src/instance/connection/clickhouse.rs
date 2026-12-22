@@ -1,5 +1,5 @@
 use super::{
-    super::{DatabasePermission, identifier::UserIdentifier},
+    super::{DatabasePermission, identifier::UserIdentifier, socket::SocketLink},
     DatabaseConnection, QueryResult,
 };
 use serde::Deserialize;
@@ -63,18 +63,24 @@ pub struct ClickhouseConnection {
     client: reqwest::Client,
     user: &'static str,
     password: String,
+    _socket: SocketLink,
 }
 
 impl ClickhouseConnection {
     pub fn new(socket: PathBuf, root_password: Option<&str>) -> anyhow::Result<Self> {
+        let socket = SocketLink::open(&socket)?;
+
         Ok(Self {
-            client: reqwest::Client::builder().unix_socket(socket).build()?,
+            client: reqwest::Client::builder()
+                .unix_socket(socket.path())
+                .build()?,
             user: if root_password.is_some() {
                 ROOT_USERNAME
             } else {
                 "default"
             },
             password: root_password.unwrap_or_default().to_string(),
+            _socket: socket,
         })
     }
 

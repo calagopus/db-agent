@@ -1,5 +1,8 @@
 use self::{mysql::MysqlExplorer, postgres::PostgresExplorer};
-use super::DatabaseType;
+use super::{
+    DatabaseType,
+    socket::{PinnedSocket, SocketLink},
+};
 use garde::Validate;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -40,15 +43,21 @@ const TENANT_POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 
 #[derive(Clone)]
 enum TenantPool {
-    Mysql(sqlx::Pool<sqlx::MySql>),
-    Postgres(sqlx::Pool<sqlx::Postgres>),
+    Mysql(sqlx::Pool<sqlx::MySql>, Arc<SocketLink>),
+    Postgres(sqlx::Pool<sqlx::Postgres>, Arc<SocketLink>),
 }
 
 impl TenantPool {
+    fn socket(&self) -> &PinnedSocket {
+        match self {
+            Self::Mysql(_, link) | Self::Postgres(_, link) => link.socket(),
+        }
+    }
+
     async fn close(self) {
         match self {
-            Self::Mysql(pool) => pool.close().await,
-            Self::Postgres(pool) => pool.close().await,
+            Self::Mysql(pool, _link) => pool.close().await,
+            Self::Postgres(pool, _link) => pool.close().await,
         }
     }
 }
@@ -204,27 +213,34 @@ impl super::Instance {
                 .with_status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
         })??;
 
+        let socket_path = self.get_control_socket_path().await;
+        let socket = PinnedSocket::open(&socket_path)?;
+
         let key = (self.uuid, database.to_owned());
         let pool = {
             let mut pools = TENANT_POOLS.lock().await;
-            pools.get_mut(&key).map(|(last_used, pool)| {
-                *last_used = std::time::Instant::now();
-                pool.clone()
-            })
+            pools
+                .get_mut(&key)
+                .filter(|(_, pool)| pool.socket().is_same(&socket))
+                .map(|(last_used, pool)| {
+                    *last_used = std::time::Instant::now();
+                    pool.clone()
+                })
         };
 
         let pool = match pool {
             Some(pool) => pool,
             None => {
-                let socket = self.get_control_socket_path().await;
+                let link = Arc::new(SocketLink::new(socket, &socket_path)?);
 
                 let pool = match self.data.read().await.database_type {
                     DatabaseType::Mariadb => {
-                        TenantPool::Mysql(MysqlExplorer::create_pool(&socket, database))
+                        TenantPool::Mysql(MysqlExplorer::create_pool(link.path(), database), link)
                     }
-                    DatabaseType::Postgres => {
-                        TenantPool::Postgres(PostgresExplorer::create_pool(&socket, database))
-                    }
+                    DatabaseType::Postgres => TenantPool::Postgres(
+                        PostgresExplorer::create_pool(link.path(), database),
+                        link,
+                    ),
                     DatabaseType::Mongodb | DatabaseType::Redis | DatabaseType::Clickhouse => {
                         return Err(unsupported_engine());
                     }
@@ -240,11 +256,11 @@ impl super::Instance {
         };
 
         let mut inner: Box<dyn ExplorerConnection> = match pool {
-            TenantPool::Mysql(pool) => Box::new(MysqlExplorer {
+            TenantPool::Mysql(pool, _link) => Box::new(MysqlExplorer {
                 connection: pool.acquire().await?,
                 database: database.to_owned(),
             }),
-            TenantPool::Postgres(pool) => Box::new(PostgresExplorer {
+            TenantPool::Postgres(pool, _link) => Box::new(PostgresExplorer {
                 connection: pool.acquire().await?,
             }),
         };

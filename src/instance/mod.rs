@@ -15,6 +15,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::RwLock,
 };
+use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
 pub mod clickhouse_backups;
@@ -28,6 +29,7 @@ pub mod mariadb_version;
 pub mod operations;
 pub mod remote;
 pub mod resources;
+pub mod socket;
 pub mod websocket;
 
 pub const STDERR_CAPTURE_LIMIT: usize = 8 * 1024;
@@ -61,6 +63,7 @@ pub fn validate_source_database_name(value: &str, _ctx: &()) -> garde::Result {
 pub struct Credentials {
     pub instance: Instance,
     pub password: Arc<str>,
+    pub revoked: CancellationToken,
 }
 
 impl Credentials {
@@ -68,6 +71,7 @@ impl Credentials {
         Self {
             instance,
             password: password.into(),
+            revoked: CancellationToken::new(),
         }
     }
 }
@@ -107,7 +111,7 @@ impl DatabaseType {
     }
 }
 
-#[derive(Clone, Copy, ToSchema, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, ToSchema, Deserialize, Serialize, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum DatabasePermission {
     None,
@@ -256,6 +260,7 @@ pub struct InnerInstance {
     backend_auth_error: RwLock<Option<String>>,
 
     power_lock: tokio::sync::Mutex<()>,
+    permission_lock: tokio::sync::Mutex<()>,
     write_lock: tokio::sync::watch::Sender<Option<WriteLockReason>>,
 
     pub suspended: AtomicBool,
@@ -324,6 +329,7 @@ impl Instance {
                 process_handle: RwLock::new(None),
                 backend_auth_error: RwLock::new(None),
                 power_lock: tokio::sync::Mutex::new(()),
+                permission_lock: tokio::sync::Mutex::new(()),
                 write_lock: tokio::sync::watch::Sender::new(None),
                 suspended,
                 operations: operations::OperationManager::new(websocket.clone()),
@@ -623,13 +629,19 @@ impl Instance {
         database: &crate::database::data::StoredDatabase,
     ) -> anyhow::Result<()> {
         self.ensure_acl_writable("delete a database").await?;
+        let _guard = self.permission_lock.lock().await;
 
         let connection = self.acl_connection().await?;
-        for (user, _) in self.get_database_users(database.uuid).await? {
+        for (user, previous) in self.get_database_users(database.uuid).await? {
             let identifier = UserIdentifier::from_parts(user.uuid.as_fields().0, &user.username)?;
-            connection
-                .apply_permission(&identifier, &database.name, DatabasePermission::None)
-                .await?;
+            self.change_permission(
+                connection.as_ref(),
+                &identifier,
+                &database.name,
+                previous,
+                DatabasePermission::None,
+            )
+            .await?;
         }
 
         connection.delete_database(&database.name).await?;
@@ -871,6 +883,7 @@ impl Instance {
     ) -> anyhow::Result<Option<crate::database::data::StoredUserDatabase>> {
         self.ensure_acl_writable("change a user's permissions")
             .await?;
+        let _guard = self.permission_lock.lock().await;
 
         let identifier = UserIdentifier::from_parts(user.uuid.as_fields().0, &user.username)?;
         let connection = self.acl_connection().await?;
@@ -886,6 +899,7 @@ impl Instance {
     ) -> anyhow::Result<Vec<crate::database::data::StoredUserDatabase>> {
         self.ensure_acl_writable("change a user's permissions")
             .await?;
+        let _guard = self.permission_lock.lock().await;
 
         let mut named = rustc_hash::FxHashSet::default();
         let mut changes = Vec::with_capacity(databases.len() + user.databases.len());
@@ -953,8 +967,19 @@ impl Instance {
         database: &crate::database::data::StoredDatabase,
         permission: DatabasePermission,
     ) -> anyhow::Result<Option<crate::database::data::StoredUserDatabase>> {
-        connection
-            .apply_permission(identifier, &database.name, permission)
+        let previous = self
+            .get_database_users(database.uuid)
+            .await?
+            .into_iter()
+            .find(|(existing, _)| existing.uuid == user.uuid)
+            .map_or(DatabasePermission::None, |(_, permission)| permission);
+
+        // stored first, or a failed store would hide the next downgrade
+        if permission > previous {
+            self.link_user(user, database, permission).await?;
+        }
+
+        self.change_permission(connection, identifier, &database.name, previous, permission)
             .await?;
 
         let stored = if permission == DatabasePermission::None {
@@ -977,6 +1002,35 @@ impl Instance {
                 "applied a permission on the backend but failed to store it: {err:#}"
             );
         })
+    }
+
+    async fn change_permission(
+        &self,
+        connection: &dyn connection::DatabaseConnection,
+        identifier: &UserIdentifier,
+        database: &str,
+        previous: DatabasePermission,
+        permission: DatabasePermission,
+    ) -> anyhow::Result<()> {
+        let downgraded = permission < previous;
+
+        // an open transaction can hold locks the change waits on
+        if downgraded {
+            connection.end_sessions(identifier).await?;
+        }
+
+        let applied = connection
+            .apply_permission(identifier, database, permission)
+            .await;
+
+        if downgraded {
+            let ended = connection.end_sessions(identifier).await;
+            self.route_inserter.end_sessions(identifier);
+            applied?;
+            return ended;
+        }
+
+        applied
     }
 
     async fn link_user(

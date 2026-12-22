@@ -7,14 +7,17 @@ use crate::{
     },
     io::SafeSliceExt,
 };
+use anyhow::Context as _;
 use bollard::errors::Error::{DockerContainerWaitError, DockerResponseServerError};
 use futures_util::StreamExt;
 use itertools::Itertools;
 use parking_lot::RwLock;
 use rand::distr::SampleString;
+use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
 use std::{
     collections::HashMap,
+    os::fd::AsFd,
     path::Path,
     pin::Pin,
     sync::{
@@ -752,17 +755,23 @@ impl DockerExecutor {
     /// A rootless engine can refuse to hand ownership to the image's uid/gid. The
     /// files are already owned by the mapped user in that case, so the refusal is
     /// absorbed once and every later chown is skipped.
-    fn chown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), std::io::Error> {
+    fn chown(&self, dir: impl AsFd, uid: u32, gid: u32) -> Result<(), std::io::Error> {
         if self.chown_refused.load(Ordering::Relaxed) {
             return Ok(());
         }
 
-        let Err(err) = std::os::unix::fs::chown(path, Some(uid), Some(gid)) else {
+        let Err(err) = rustix::fs::chownat(
+            dir,
+            "",
+            Some(rustix::fs::Uid::from_raw(uid)),
+            Some(rustix::fs::Gid::from_raw(gid)),
+            rustix::fs::AtFlags::EMPTY_PATH,
+        ) else {
             return Ok(());
         };
 
         if !self.app_config.load().docker.rootless.enabled {
-            return Err(err);
+            return Err(err.into());
         }
 
         if !self.chown_refused.swap(true, Ordering::Relaxed) {
@@ -1681,6 +1690,7 @@ impl super::ProcessHandle for DockerProcessHandle {
                 }),
             )
             .await
+            .map(|_| ())
             .map_err(Into::into)
     }
 
@@ -1746,16 +1756,27 @@ impl super::ContainerExecutor for DockerExecutor {
         let data_dir = self.app_config.data_path(data.uuid);
 
         self.pull_image(instance, &data.image, false).await?;
-        tokio::fs::create_dir_all(data_dir.join("volumes")).await?;
+        let volumes_dir = data_dir.join("volumes");
+        tokio::fs::create_dir_all(&volumes_dir).await?;
         for mapping in &data.volumes {
-            let host_path = mapping.host_path(&self.app_config, data.uuid);
-            tokio::fs::create_dir_all(&host_path).await?;
-            self.chown(&host_path, data.image_uid, data.image_gid)?;
+            let dir = mapping.create_host_dir(&volumes_dir).with_context(|| {
+                format!(
+                    "failed to prepare volume directory {:?}",
+                    mapping.host_name()
+                )
+            })?;
+            self.chown(&dir, data.image_uid, data.image_gid)?;
         }
 
         let socket_dir = self.app_config.socket_path(data.uuid);
         tokio::fs::create_dir_all(&socket_dir).await?;
-        self.chown(&socket_dir, data.image_uid, data.image_gid)?;
+        let dir = rustix::fs::open(
+            &socket_dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        self.chown(&dir, data.image_uid, data.image_gid)?;
 
         let relay = crate::bins::get_relay_bin_path(&self.app_config).await?;
         let bollard_config =
@@ -1832,9 +1853,10 @@ impl super::ContainerExecutor for DockerExecutor {
 
         for c in containers {
             let Some(id) = c.id else { continue };
-            if let Err(err) = self.docker.remove_container_forgiving(&id).await {
-                tracing::error!(instance = %instance.uuid, container = %id, "failed to remove container: {err}");
-            }
+            self.docker
+                .remove_container_forgiving(&id)
+                .await
+                .with_context(|| format!("failed to remove container {id}"))?;
         }
 
         Ok(())

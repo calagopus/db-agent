@@ -50,7 +50,9 @@ fn load_config(
     let key: PrivateKeyDer = rustls_pemfile::private_key(&mut &key_pem[..])?
         .ok_or_else(|| anyhow::anyhow!("no private key in {key}"))?;
 
-    let mut config = ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
@@ -65,7 +67,7 @@ async fn ktls_ciphers() -> Option<Arc<CompatibleCiphers>> {
 }
 
 async fn detect_ktls_support() -> Option<Arc<CompatibleCiphers>> {
-    let ciphers = match tokio::time::timeout(PROBE_TIMEOUT, CompatibleCiphers::new()).await {
+    let mut ciphers = match tokio::time::timeout(PROBE_TIMEOUT, CompatibleCiphers::new()).await {
         Ok(Ok(ciphers)) => ciphers,
         Ok(Err(err)) => {
             tracing::warn!("failed to probe kernel tls support: {:#?}", err);
@@ -79,10 +81,10 @@ async fn detect_ktls_support() -> Option<Arc<CompatibleCiphers>> {
         }
     };
 
+    // ktls hands the kernel an iv rustls already used for its Finished record on TLS 1.2 AES-GCM
+    ciphers.tls12 = Default::default();
+
     let supported = [
-        ("TLS1.2 AES-GCM-128", ciphers.tls12.aes_gcm_128),
-        ("TLS1.2 AES-GCM-256", ciphers.tls12.aes_gcm_256),
-        ("TLS1.2 CHACHA20-POLY1305", ciphers.tls12.chacha20_poly1305),
         ("TLS1.3 AES-GCM-128", ciphers.tls13.aes_gcm_128),
         ("TLS1.3 AES-GCM-256", ciphers.tls13.aes_gcm_256),
         ("TLS1.3 CHACHA20-POLY1305", ciphers.tls13.chacha20_poly1305),

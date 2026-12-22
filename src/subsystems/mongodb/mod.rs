@@ -1,6 +1,9 @@
 use crate::{
     config::Config,
-    instance::{DatabaseType, identifier::UserIdentifier, manager::DatabaseRouteManager},
+    instance::{
+        Credentials, DatabaseType, identifier::UserIdentifier, manager::DatabaseRouteManager,
+        socket,
+    },
     subsystems::status::SubsystemConnections,
     tls::{MaybeKtlsStream, ReloadableAcceptor},
     utils::bad,
@@ -14,7 +17,7 @@ use scram::Scram;
 use std::{net::SocketAddr, path::Path, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite, copy_bidirectional},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, TcpStream},
 };
 
 mod protocol;
@@ -101,9 +104,9 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     routes: &DatabaseRouteManager,
     peer: SocketAddr,
 ) -> std::io::Result<()> {
-    let mut scram: Option<(Scram, Option<crate::instance::Instance>)> = None;
+    let mut scram: Option<(Scram, Option<Credentials>)> = None;
 
-    let (st, mut backend, instance) = loop {
+    let (st, mut backend, creds) = loop {
         let (reqid, opcode, body) = read_message(&mut stream).await?;
 
         if opcode == OP_QUERY {
@@ -197,25 +200,24 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
 
                 write_op_msg(&mut stream, reqid, &sasl_start_reply(&server_first)).await?;
 
-                scram = Some((st, Some(creds.instance)));
+                scram = Some((st, Some(creds)));
             }
             "saslContinue" => {
-                let (st, instance) = scram
+                let (st, creds) = scram
                     .take()
                     .ok_or_else(|| bad("saslContinue before saslStart"))?;
                 let payload = msg
                     .get_binary_generic("payload")
                     .map_err(|_| bad("no payload"))?;
                 let client_final = String::from_utf8_lossy(payload).into_owned();
-                let (Some(server_final), Some(instance)) = (st.verify(&client_final), instance)
-                else {
+                let (Some(server_final), Some(creds)) = (st.verify(&client_final), creds) else {
                     write_op_msg(&mut stream, reqid, &sasl_error("authentication failed")).await?;
                     return Ok(());
                 };
 
                 // the backend answers before the client is told it is in, an offline instance
                 // would otherwise reach the client as a dropped connection instead of an error
-                let mut backend = match UnixStream::connect(&st.socket).await {
+                let mut backend = match socket::connect(&st.socket).await {
                     Ok(backend) => backend,
                     Err(err) => {
                         write_op_msg(&mut stream, reqid, &sasl_error("database is offline"))
@@ -242,7 +244,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                     "ok": 1.0,
                 };
                 write_op_msg(&mut stream, reqid, &reply).await?;
-                break (st, backend, instance);
+                break (st, backend, creds);
             }
             _ => {
                 write_op_msg(&mut stream, reqid, &doc! { "ok": 1.0 }).await?;
@@ -259,8 +261,13 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
         .ok()
         .map(|id| status.connect(id, Some(st.db.to_string()).filter(|s| !s.is_empty())));
     let (c2b, b2c) = tokio::select! {
+        biased;
+        _ = creds.revoked.cancelled() => {
+            tracing::info!(%peer, "closed: credentials revoked");
+            return Ok(());
+        }
         copied = copy_bidirectional(&mut stream, &mut backend) => copied?,
-        _ = instance.write_locked() => {
+        _ = creds.instance.write_locked() => {
             tracing::info!(%peer, "closed: instance write locked");
             return Ok(());
         }

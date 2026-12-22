@@ -52,6 +52,10 @@ pub trait DatabaseConnection: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn delete_user(&self, user: &UserIdentifier) -> anyhow::Result<()>;
 
+    async fn end_sessions(&self, _user: &UserIdentifier) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn apply_permission(
         &self,
         user: &UserIdentifier,
@@ -94,7 +98,7 @@ impl super::Instance {
                     root_password.as_deref(),
                 )?)
             }
-            super::DatabaseType::Redis => Box::new(redis::RedisConnection::new(socket)?),
+            super::DatabaseType::Redis => Box::new(redis::RedisConnection::new(socket)),
             super::DatabaseType::Clickhouse => Box::new(self.clickhouse_connection().await?),
         })
     }

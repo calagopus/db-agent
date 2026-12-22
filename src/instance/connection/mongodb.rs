@@ -1,5 +1,5 @@
 use super::{
-    super::{DatabasePermission, identifier::UserIdentifier},
+    super::{DatabasePermission, identifier::UserIdentifier, socket::SocketLink},
     DatabaseConnection, QueryResult,
 };
 use mongodb::bson::{Bson, Document, doc};
@@ -10,12 +10,16 @@ pub const ROOT_USERNAME: &str = "calagopus_root";
 
 pub struct MongodbConnection {
     client: mongodb::Client,
+    _socket: SocketLink,
 }
 
 impl MongodbConnection {
     pub fn new(socket: PathBuf, root_password: Option<&str>) -> anyhow::Result<Self> {
+        let socket = SocketLink::open(&socket)?;
         let options = mongodb::options::ClientOptions::builder()
-            .hosts(vec![mongodb::options::ServerAddress::Unix { path: socket }])
+            .hosts(vec![mongodb::options::ServerAddress::Unix {
+                path: socket.path().to_path_buf(),
+            }])
             .direct_connection(true)
             .server_selection_timeout(std::time::Duration::from_secs(5))
             .credential(root_password.map(|password| {
@@ -29,6 +33,7 @@ impl MongodbConnection {
 
         Ok(Self {
             client: mongodb::Client::with_options(options)?,
+            _socket: socket,
         })
     }
 

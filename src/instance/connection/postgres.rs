@@ -1,5 +1,5 @@
 use super::{
-    super::{DatabasePermission, identifier::UserIdentifier},
+    super::{DatabasePermission, identifier::UserIdentifier, socket::SocketLink},
     DatabaseConnection, QueryResult,
 };
 use futures_util::StreamExt;
@@ -85,7 +85,9 @@ impl PostgresConnection {
     }
 
     async fn client(&self, database: &str) -> anyhow::Result<PgConnection> {
-        Ok(PgConnection::connect_with(&connect_options(&self.socket, database)).await?)
+        let socket = SocketLink::open(&self.socket)?;
+
+        Ok(PgConnection::connect_with(&connect_options(socket.path(), database)).await?)
     }
 
     async fn execute(&self, sql: &str) -> anyhow::Result<()> {
@@ -133,7 +135,9 @@ impl DatabaseConnection for PostgresConnection {
             quote_ident(&user.to_string()),
             quote_literal(password)
         ))
-        .await
+        .await?;
+
+        self.end_sessions(user).await
     }
 
     async fn delete_user(&self, user: &UserIdentifier) -> anyhow::Result<()> {
@@ -167,6 +171,9 @@ impl DatabaseConnection for PostgresConnection {
 
         let role = quote_ident(&name);
 
+        self.execute(&format!("ALTER ROLE {role} NOLOGIN")).await?;
+        self.end_sessions(user).await?;
+
         for database in &databases {
             self.ensure_roles(database).await?;
             self.execute_in(
@@ -188,6 +195,14 @@ impl DatabaseConnection for PostgresConnection {
         self.execute(&format!(
             "REASSIGN OWNED BY {role} TO {}; DROP OWNED BY {role}; DROP ROLE IF EXISTS {role}",
             quote_ident(ADMIN_USER)
+        ))
+        .await
+    }
+
+    async fn end_sessions(&self, user: &UserIdentifier) -> anyhow::Result<()> {
+        self.execute(&format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = {}",
+            quote_literal(&user.to_string())
         ))
         .await
     }

@@ -1,6 +1,6 @@
 use crate::{
     config::Config,
-    instance::{DatabaseType, identifier::UserIdentifier, manager::DatabaseRouteManager},
+    instance::{DatabaseType, identifier::UserIdentifier, manager::DatabaseRouteManager, socket},
     io::{SafeSliceExt, SafeSliceMutExt},
     subsystems::status::SubsystemConnections,
     tls::ReloadableAcceptor,
@@ -56,8 +56,8 @@ pub async fn run(
     .await
 }
 
-pub async fn read_server_version(socket: &std::path::Path) -> std::io::Result<String> {
-    let mut stream = UnixStream::connect(socket).await?;
+pub async fn read_server_version(path: &std::path::Path) -> std::io::Result<String> {
+    let mut stream = socket::connect(path).await?;
     let (_, hs) = read_packet(&mut stream).await?;
     let (_, _, version) = protocol::parse_server_handshake(&hs)?;
 
@@ -197,7 +197,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // the backend answers before the client is told it is in, an offline instance or a refused
     // database would otherwise reach the client as a dropped connection instead of an error
-    let mut backend = match UnixStream::connect(&creds.instance.get_socket_path().await).await {
+    let mut backend = match socket::connect(&creds.instance.get_socket_path().await).await {
         Ok(backend) => backend,
         Err(err) => {
             write_packet(
@@ -241,6 +241,11 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
         .map(|id| status.connect(id, Some(hr.database.to_string()).filter(|s| !s.is_empty())));
     let mut stream = protocol::CommandFilter::new(stream);
     let (c2b, b2c) = tokio::select! {
+        biased;
+        _ = creds.revoked.cancelled() => {
+            tracing::info!(%peer, conn = connection_id, "closed: credentials revoked");
+            return Ok(());
+        }
         copied = copy_bidirectional(&mut stream, &mut backend) => copied?,
         _ = creds.instance.write_locked() => {
             tracing::info!(%peer, conn = connection_id, "closed: instance write locked");

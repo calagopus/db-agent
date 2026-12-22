@@ -1,5 +1,5 @@
 use super::{
-    super::{DatabasePermission, identifier::UserIdentifier},
+    super::{DatabasePermission, identifier::UserIdentifier, socket::PinnedSocket},
     DatabaseConnection, QueryResult,
 };
 use futures_util::StreamExt;
@@ -73,22 +73,22 @@ fn row_values(row: &MySqlRow) -> Vec<serde_json::Value> {
 }
 
 pub struct MariadbConnection {
-    options: MySqlConnectOptions,
+    socket: PathBuf,
 }
 
 impl MariadbConnection {
     pub fn new(socket: PathBuf) -> Self {
-        Self {
-            options: connect_options(&socket, None),
-        }
+        Self { socket }
     }
 
-    async fn conn(&self) -> anyhow::Result<MySqlConnection> {
-        Ok(MySqlConnection::connect_with(&self.options).await?)
+    async fn conn(&self, database: Option<&str>) -> anyhow::Result<MySqlConnection> {
+        let socket = PinnedSocket::open(&self.socket)?;
+
+        Ok(MySqlConnection::connect_with(&connect_options(&socket.path(), database)).await?)
     }
 
     async fn execute(&self, sql: String) -> anyhow::Result<()> {
-        let mut conn = self.conn().await?;
+        let mut conn = self.conn(None).await?;
         conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)))
             .await?;
         let _ = conn.close().await;
@@ -117,12 +117,24 @@ impl DatabaseConnection for MariadbConnection {
             quote_literal(&user.to_string()),
             quote_literal(password)
         ))
-        .await
+        .await?;
+
+        self.end_sessions(user).await
     }
 
     async fn delete_user(&self, user: &UserIdentifier) -> anyhow::Result<()> {
         self.execute(format!(
             "DROP USER IF EXISTS {}@'%'",
+            quote_literal(&user.to_string())
+        ))
+        .await?;
+
+        self.end_sessions(user).await
+    }
+
+    async fn end_sessions(&self, user: &UserIdentifier) -> anyhow::Result<()> {
+        self.execute(format!(
+            "KILL USER {}@'%'",
             quote_literal(&user.to_string())
         ))
         .await
@@ -169,7 +181,7 @@ impl DatabaseConnection for MariadbConnection {
     }
 
     async fn get_size(&self, name: &str) -> anyhow::Result<i64> {
-        let mut conn = self.conn().await?;
+        let mut conn = self.conn(None).await?;
         let size: Option<i64> = sqlx::query_scalar(
             "SELECT CAST(SUM(data_length + index_length) AS SIGNED) FROM information_schema.tables WHERE table_schema = ?",
         )
@@ -182,11 +194,7 @@ impl DatabaseConnection for MariadbConnection {
     }
 
     async fn query(&self, db: Option<&str>, query: &str) -> anyhow::Result<QueryResult> {
-        let options = match db {
-            Some(db) => self.options.clone().database(db),
-            None => self.options.clone(),
-        };
-        let mut conn = MySqlConnection::connect_with(&options).await?;
+        let mut conn = self.conn(db).await?;
 
         let mut result = QueryResult::default();
         let mut new_set = true;

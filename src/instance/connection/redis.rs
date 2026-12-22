@@ -1,5 +1,5 @@
 use super::{
-    super::{DatabasePermission, identifier::UserIdentifier},
+    super::{DatabasePermission, identifier::UserIdentifier, socket::PinnedSocket},
     DatabaseConnection, QueryResult,
 };
 use std::path::PathBuf;
@@ -37,18 +37,19 @@ fn no_databases() -> anyhow::Error {
 }
 
 pub struct RedisConnection {
-    client: redis::Client,
+    socket: PathBuf,
 }
 
 impl RedisConnection {
-    pub fn new(socket: PathBuf) -> anyhow::Result<Self> {
-        Ok(Self {
-            client: redis::Client::open(format!("unix://{}", socket.display()))?,
-        })
+    pub fn new(socket: PathBuf) -> Self {
+        Self { socket }
     }
 
     async fn conn(&self) -> anyhow::Result<redis::aio::MultiplexedConnection> {
-        Ok(self.client.get_multiplexed_async_connection().await?)
+        let socket = PinnedSocket::open(&self.socket)?;
+        let client = redis::Client::open(format!("unix://{}", socket.path().display()))?;
+
+        Ok(client.get_multiplexed_async_connection().await?)
     }
 }
 

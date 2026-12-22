@@ -424,10 +424,29 @@ impl DatabaseRouteTableInserter {
             return;
         }
 
-        self.manager
+        if let Some(credentials) = self
+            .manager
             .table(self.r#type)
             .write()
-            .remove(&user.short_uuid());
+            .remove(&user.short_uuid())
+        {
+            credentials.revoked.cancel();
+        }
+    }
+
+    pub fn end_sessions(&self, user: &UserIdentifier) {
+        if !self.inserted_users.read().contains(&user.short_uuid()) {
+            return;
+        }
+
+        if let Some(credentials) = self
+            .manager
+            .table(self.r#type)
+            .write()
+            .get_mut(&user.short_uuid())
+        {
+            std::mem::take(&mut credentials.revoked).cancel();
+        }
     }
 
     pub fn clear(&self) {
@@ -435,7 +454,9 @@ impl DatabaseRouteTableInserter {
         let table = self.manager.table(self.r#type);
         let mut write = table.write();
         for user in inserted.drain() {
-            write.remove(&user);
+            if let Some(credentials) = write.remove(&user) {
+                credentials.revoked.cancel();
+            }
         }
     }
 }
@@ -445,7 +466,9 @@ impl Drop for DatabaseRouteTableInserter {
         let table = self.manager.table(self.r#type);
         let mut write = table.write();
         for user in self.inserted_users.get_mut().iter() {
-            write.remove(user);
+            if let Some(credentials) = write.remove(user) {
+                credentials.revoked.cancel();
+            }
         }
     }
 }

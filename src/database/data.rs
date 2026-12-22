@@ -1,4 +1,5 @@
 use crate::instance::{DatabasePermission, DatabaseType};
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Row, sqlite::SqliteRow};
 use std::collections::BTreeMap;
@@ -38,15 +39,41 @@ impl<'a> VolumeMappingEntry<'a> {
         database_uuid: uuid::Uuid,
     ) -> std::path::PathBuf {
         let mut path = config.data_path(database_uuid).join("volumes");
-        path.extend(
-            std::path::Path::new(self.host_name)
-                .components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(p) => Some(p),
-                    _ => None,
-                }),
-        );
+        path.extend(self.host_components());
         path
+    }
+
+    fn host_components(&self) -> impl Iterator<Item = &'a std::ffi::OsStr> {
+        std::path::Path::new(self.host_name)
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(p) => Some(p),
+                _ => None,
+            })
+    }
+
+    /// creates the volume directory beneath `volumes`, refusing symlinks a container left behind
+    pub fn create_host_dir(
+        &self,
+        volumes: &std::path::Path,
+    ) -> std::io::Result<std::os::fd::OwnedFd> {
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+
+        let mut dir = rustix::fs::open(volumes, flags, Mode::empty())?;
+        for component in self.host_components() {
+            match rustix::fs::mkdirat(&dir, component, Mode::from_raw_mode(0o777)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(err) => return Err(err.into()),
+            }
+            dir = rustix::fs::openat(&dir, component, flags | OFlags::NOFOLLOW, Mode::empty())?;
+        }
+
+        Ok(dir)
+    }
+
+    #[inline]
+    pub fn host_name(&self) -> &str {
+        self.host_name
     }
 
     #[inline]
@@ -460,6 +487,10 @@ impl FromRow<'_, SqliteRow> for StoredUserDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, symlink},
+    };
 
     // check_control_socket
 
@@ -475,5 +506,69 @@ mod tests {
         assert!(
             check_control_socket("/run/db/1/mysqld.sock", Some("/run/db/control.sock")).is_err()
         );
+    }
+
+    // VolumeMappingEntry
+
+    fn volume(host_name: &str) -> VolumeMappingEntry<'_> {
+        VolumeMappingEntry {
+            host_name,
+            container_path: "/data",
+        }
+    }
+
+    #[test]
+    fn create_host_dir_is_idempotent_and_returns_created_directory() {
+        let volumes = tempfile::tempdir().unwrap();
+
+        for _ in 0..2 {
+            let fd = volume("1/data").create_host_dir(volumes.path()).unwrap();
+            let opened = std::fs::File::from(fd).metadata().unwrap();
+            let created = std::fs::symlink_metadata(volumes.path().join("1/data")).unwrap();
+
+            assert!(created.is_dir());
+            assert_eq!((opened.dev(), opened.ino()), (created.dev(), created.ino()));
+        }
+    }
+
+    #[test]
+    fn create_host_dir_refuses_symlinks() {
+        for link in ["1", "1/data"] {
+            let volumes = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let link = volumes.path().join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.path(), &link).unwrap();
+
+            assert!(volume("1/data").create_host_dir(volumes.path()).is_err());
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn create_host_dir_stays_inside_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let volumes = root_path.join("volumes");
+        std::fs::create_dir(&volumes).unwrap();
+        let absolute = root_path.join("absolute");
+
+        for host_name in [
+            "..",
+            "../escape",
+            "1/../../escape",
+            absolute.to_str().unwrap(),
+        ] {
+            if let Ok(fd) = volume(host_name).create_host_dir(&volumes) {
+                let opened =
+                    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
+                assert!(opened.starts_with(&volumes), "{host_name}: {opened:?}");
+            }
+            assert_eq!(
+                std::fs::read_dir(&root_path).unwrap().count(),
+                1,
+                "{host_name}"
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     config::Config,
-    instance::{DatabaseType, identifier::UserIdentifier, manager::DatabaseRouteManager},
+    instance::{DatabaseType, identifier::UserIdentifier, manager::DatabaseRouteManager, socket},
     subsystems::status::SubsystemConnections,
     tls::{MaybeKtlsStream, ReloadableAcceptor},
 };
@@ -8,7 +8,7 @@ use protocol::Params;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy_bidirectional},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, TcpStream},
 };
 
 mod protocol;
@@ -159,7 +159,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     // instance would otherwise reach the client as a dropped connection instead of an error.
     // AuthenticationOk still precedes authenticate_backend, which relays the backend's
     // ParameterStatus/BackendKeyData/ReadyForQuery straight to the client
-    let mut backend = match UnixStream::connect(&creds.instance.get_socket_path().await).await {
+    let mut backend = match socket::connect(&creds.instance.get_socket_path().await).await {
         Ok(backend) => backend,
         Err(err) => {
             protocol::send_error(&mut stream, "57P03", "database is offline").await?;
@@ -182,6 +182,11 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     let _guard =
         user_id.map(|id| status.connect(id, Some(database.to_string()).filter(|s| !s.is_empty())));
     let (c2b, b2c) = tokio::select! {
+        biased;
+        _ = creds.revoked.cancelled() => {
+            tracing::info!(%peer, "closed: credentials revoked");
+            return Ok(());
+        }
         copied = copy_bidirectional(&mut stream, &mut backend) => copied?,
         _ = creds.instance.write_locked() => {
             tracing::info!(%peer, "closed: instance write locked");

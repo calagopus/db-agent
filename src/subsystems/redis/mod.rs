@@ -1,13 +1,13 @@
 use crate::{
     config::Config,
-    instance::{DatabaseType, identifier::UserIdentifier, manager::DatabaseRouteManager},
+    instance::{DatabaseType, identifier::UserIdentifier, manager::DatabaseRouteManager, socket},
     subsystems::status::SubsystemConnections,
     tls::{MaybeKtlsStream, ReloadableAcceptor},
 };
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, TcpStream},
 };
 
 mod resp;
@@ -168,7 +168,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     }
 
-    let mut backend = match UnixStream::connect(&creds.instance.get_socket_path().await).await {
+    let mut backend = match socket::connect(&creds.instance.get_socket_path().await).await {
         Ok(backend) => backend,
         Err(err) => {
             tracing::debug!(
@@ -188,6 +188,11 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
 
     let _guard = user_id.map(|id| status.connect(id, None));
     let (c2b, b2c) = tokio::select! {
+        biased;
+        _ = creds.revoked.cancelled() => {
+            tracing::info!(%peer, "closed: credentials revoked");
+            return Ok(());
+        }
         copied = tokio::io::copy_bidirectional(&mut client, &mut backend) => copied?,
         _ = creds.instance.write_locked() => {
             tracing::info!(%peer, "closed: instance write locked");
