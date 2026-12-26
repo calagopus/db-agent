@@ -116,17 +116,13 @@ pub fn encode_command(args: &[Vec<u8>]) -> Vec<u8> {
 }
 
 pub fn extract_hello_user(args: &[Vec<u8>]) -> Option<String> {
-    let pos = args
-        .iter()
-        .position(|a| a.as_slice().eq_ignore_ascii_case(b"AUTH"))?;
+    let pos = args.iter().position(|a| a.eq_ignore_ascii_case(b"AUTH"))?;
     args.get(pos + 1)
         .map(|u| String::from_utf8_lossy(u).into_owned())
 }
 
 pub fn extract_hello_password(args: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let pos = args
-        .iter()
-        .position(|a| a.as_slice().eq_ignore_ascii_case(b"AUTH"))?;
+    let pos = args.iter().position(|a| a.eq_ignore_ascii_case(b"AUTH"))?;
     args.get(pos + 2).cloned()
 }
 
@@ -134,7 +130,7 @@ pub fn strip_hello_auth(args: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = 0;
     while let Some(arg) = args.get(i) {
-        if arg.as_slice().eq_ignore_ascii_case(b"AUTH") {
+        if arg.eq_ignore_ascii_case(b"AUTH") {
             i += 3; // skip AUTH + username + password
         } else {
             out.push(arg.clone());
