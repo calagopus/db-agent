@@ -1,6 +1,7 @@
 use self::{mysql::MysqlExplorer, postgres::PostgresExplorer};
 use super::{
     DatabaseType,
+    connection::QueryUser,
     socket::{PinnedSocket, SocketLink},
 };
 use garde::Validate;
@@ -63,7 +64,8 @@ impl TenantPool {
 }
 
 type TenantPoolValue = (std::time::Instant, TenantPool);
-type TenantPoolMap = HashMap<(uuid::Uuid, String), TenantPoolValue>;
+type TenantPoolKey = (uuid::Uuid, String, Option<QueryUser>);
+type TenantPoolMap = HashMap<TenantPoolKey, TenantPoolValue>;
 static TENANT_POOLS: LazyLock<Arc<tokio::sync::Mutex<TenantPoolMap>>> = LazyLock::new(|| {
     let pools = Arc::new(tokio::sync::Mutex::new(TenantPoolMap::new()));
 
@@ -98,7 +100,7 @@ static TENANT_POOLS: LazyLock<Arc<tokio::sync::Mutex<TenantPoolMap>>> = LazyLock
 pub async fn close_pools(instance: uuid::Uuid) {
     let mut evicted = Vec::new();
     let mut pools = TENANT_POOLS.lock().await;
-    pools.retain(|(uuid, _), (_, pool)| {
+    pools.retain(|(uuid, _, _), (_, pool)| {
         if *uuid == instance {
             evicted.push(pool.clone());
             false
@@ -195,6 +197,7 @@ impl super::Instance {
     async fn connect_explorer(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         read_only: bool,
     ) -> Result<TenantConnection, anyhow::Error> {
         if !read_only {
@@ -202,6 +205,7 @@ impl super::Instance {
         }
 
         self.ensure_online("explore the database").await?;
+        let user = self.get_query_user(user).await?;
 
         let permit = tokio::time::timeout(
             TENANT_PERMIT_TIMEOUT,
@@ -216,7 +220,7 @@ impl super::Instance {
         let socket_path = self.get_control_socket_path().await;
         let socket = PinnedSocket::open(&socket_path)?;
 
-        let key = (self.uuid, database.to_owned());
+        let key = (self.uuid, database.to_owned(), user);
         let pool = {
             let mut pools = TENANT_POOLS.lock().await;
             pools
@@ -234,11 +238,12 @@ impl super::Instance {
                 let link = Arc::new(SocketLink::new(socket, &socket_path)?);
 
                 let pool = match self.data.read().await.database_type {
-                    DatabaseType::Mariadb => {
-                        TenantPool::Mysql(MysqlExplorer::create_pool(link.path(), database), link)
-                    }
+                    DatabaseType::Mariadb => TenantPool::Mysql(
+                        MysqlExplorer::create_pool(link.path(), database, key.2.as_ref()),
+                        link,
+                    ),
                     DatabaseType::Postgres => TenantPool::Postgres(
-                        PostgresExplorer::create_pool(link.path(), database),
+                        PostgresExplorer::create_pool(link.path(), database, key.2.as_ref()),
                         link,
                     ),
                     DatabaseType::Mongodb | DatabaseType::Redis | DatabaseType::Clickhouse => {
@@ -257,11 +262,11 @@ impl super::Instance {
 
         let mut inner: Box<dyn ExplorerConnection> = match pool {
             TenantPool::Mysql(pool, _link) => Box::new(MysqlExplorer {
-                connection: pool.acquire().await?,
+                connection: pool.acquire().await.map_err(query_error)?,
                 database: database.to_owned(),
             }),
             TenantPool::Postgres(pool, _link) => Box::new(PostgresExplorer {
-                connection: pool.acquire().await?,
+                connection: pool.acquire().await.map_err(query_error)?,
             }),
         };
 
@@ -276,6 +281,7 @@ impl super::Instance {
     pub async fn run_explorer_query(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         sql: &str,
         max_rows: u32,
         read_only: bool,
@@ -283,7 +289,7 @@ impl super::Instance {
         // read_only is a session default the query itself can switch off
         self.ensure_unlocked("run a query")?;
 
-        let mut connection = self.connect_explorer(database, read_only).await?;
+        let mut connection = self.connect_explorer(database, user, read_only).await?;
         connection.inner.close_on_drop();
 
         let results = tokio::time::timeout(QUERY_CONNECTION_TIMEOUT, async move {
@@ -501,8 +507,9 @@ impl super::Instance {
     pub async fn get_explorer_schema(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
     ) -> Result<DatabaseSchema, anyhow::Error> {
-        let mut connection = self.connect_explorer(database, true).await?;
+        let mut connection = self.connect_explorer(database, user, true).await?;
 
         let result = tokio::time::timeout(QUERY_CONNECTION_TIMEOUT, async {
             connection.inner.schema_tables().await
@@ -572,6 +579,9 @@ fn default_browse_limit() -> u32 {
 
 #[derive(ToSchema, Validate, Deserialize)]
 pub struct BrowseOptions {
+    #[garde(skip)]
+    pub user: Option<uuid::Uuid>,
+
     #[garde(inner(length(chars, min = 1, max = 255)))]
     #[schema(min_length = 1, max_length = 255)]
     pub schema: Option<String>,
@@ -744,7 +754,7 @@ impl super::Instance {
     ) -> Result<QueryResultSet, anyhow::Error> {
         let direction = if options.descending { "DESC" } else { "ASC" };
 
-        let mut connection = self.connect_explorer(database, true).await?;
+        let mut connection = self.connect_explorer(database, options.user, true).await?;
 
         let result = tokio::time::timeout(QUERY_CONNECTION_TIMEOUT, async {
             let columns = connection
@@ -918,13 +928,14 @@ impl super::Instance {
     pub async fn mutate_explorer_rows(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         schema: Option<&str>,
         table: &str,
         operation: RowOperation<'_>,
     ) -> Result<u64, anyhow::Error> {
         check_batch(operation.len())?;
 
-        let mut connection = self.connect_explorer(database, false).await?;
+        let mut connection = self.connect_explorer(database, user, false).await?;
 
         let result = tokio::time::timeout(QUERY_CONNECTION_TIMEOUT, async {
             let columns = connection.inner.table_columns(schema, table).await?;
@@ -1229,6 +1240,7 @@ impl super::Instance {
     pub async fn explorer_column_types(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
     ) -> Result<Vec<String>, anyhow::Error> {
         match self.data.read().await.database_type {
             DatabaseType::Mariadb => {
@@ -1240,7 +1252,7 @@ impl super::Instance {
             }
         }
 
-        let mut connection = self.connect_explorer(database, true).await?;
+        let mut connection = self.connect_explorer(database, user, true).await?;
 
         connection.inner.column_types().await
     }
@@ -1248,11 +1260,12 @@ impl super::Instance {
     pub async fn create_explorer_table(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         schema: Option<&str>,
         table: &str,
         columns: &[ColumnDefinition],
     ) -> Result<(), anyhow::Error> {
-        let mut connection = self.connect_explorer(database, false).await?;
+        let mut connection = self.connect_explorer(database, user, false).await?;
         connection.inner.close_on_drop();
 
         run_ddl(async move {
@@ -1272,6 +1285,7 @@ impl super::Instance {
     async fn run_table_ddl(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         schema: Option<&str>,
         table: &str,
         build: impl FnOnce(
@@ -1280,7 +1294,7 @@ impl super::Instance {
             &[SchemaColumn],
         ) -> Result<String, anyhow::Error>,
     ) -> Result<(), anyhow::Error> {
-        let mut connection = self.connect_explorer(database, false).await?;
+        let mut connection = self.connect_explorer(database, user, false).await?;
         connection.inner.close_on_drop();
 
         run_ddl(async move {
@@ -1300,12 +1314,14 @@ impl super::Instance {
     pub async fn rename_explorer_table(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         schema: Option<&str>,
         table: &str,
         new_name: &str,
     ) -> Result<(), anyhow::Error> {
         self.run_table_ddl(
             database,
+            user,
             schema,
             table,
             |connection, qualified, _columns| {
@@ -1321,11 +1337,13 @@ impl super::Instance {
     pub async fn drop_explorer_table(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         schema: Option<&str>,
         table: &str,
     ) -> Result<(), anyhow::Error> {
         self.run_table_ddl(
             database,
+            user,
             schema,
             table,
             |_connection, qualified, _columns| Ok(format!("DROP TABLE {qualified}")),
@@ -1336,48 +1354,63 @@ impl super::Instance {
     pub async fn rename_explorer_column(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         schema: Option<&str>,
         table: &str,
         column: &str,
         new_name: &str,
     ) -> Result<(), anyhow::Error> {
-        self.run_table_ddl(database, schema, table, |connection, qualified, columns| {
-            if !columns.iter().any(|entry| entry.name == column) {
-                return Err(unknown_column(column));
-            }
+        self.run_table_ddl(
+            database,
+            user,
+            schema,
+            table,
+            |connection, qualified, columns| {
+                if !columns.iter().any(|entry| entry.name == column) {
+                    return Err(unknown_column(column));
+                }
 
-            Ok(format!(
-                "ALTER TABLE {qualified} RENAME COLUMN {} TO {}",
-                connection.quote_ident(column),
-                connection.quote_ident(new_name)
-            ))
-        })
+                Ok(format!(
+                    "ALTER TABLE {qualified} RENAME COLUMN {} TO {}",
+                    connection.quote_ident(column),
+                    connection.quote_ident(new_name)
+                ))
+            },
+        )
         .await
     }
 
     pub async fn drop_explorer_column(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         schema: Option<&str>,
         table: &str,
         column: &str,
     ) -> Result<(), anyhow::Error> {
-        self.run_table_ddl(database, schema, table, |connection, qualified, columns| {
-            if !columns.iter().any(|entry| entry.name == column) {
-                return Err(unknown_column(column));
-            }
+        self.run_table_ddl(
+            database,
+            user,
+            schema,
+            table,
+            |connection, qualified, columns| {
+                if !columns.iter().any(|entry| entry.name == column) {
+                    return Err(unknown_column(column));
+                }
 
-            Ok(format!(
-                "ALTER TABLE {qualified} DROP COLUMN {}",
-                connection.quote_ident(column)
-            ))
-        })
+                Ok(format!(
+                    "ALTER TABLE {qualified} DROP COLUMN {}",
+                    connection.quote_ident(column)
+                ))
+            },
+        )
         .await
     }
 
     pub async fn add_explorer_column(
         &self,
         database: &str,
+        user: Option<uuid::Uuid>,
         schema: Option<&str>,
         table: &str,
         column: &ColumnDefinition,
@@ -1388,7 +1421,7 @@ impl super::Instance {
             ));
         }
 
-        let mut connection = self.connect_explorer(database, false).await?;
+        let mut connection = self.connect_explorer(database, user, false).await?;
         connection.inner.close_on_drop();
 
         run_ddl(async move {

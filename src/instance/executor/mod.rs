@@ -5,6 +5,7 @@ pub mod docker;
 
 pub struct ExecOptions {
     pub command: Vec<String>,
+    pub env: Vec<String>,
     pub tty: bool,
     pub user: Option<String>,
     pub working_dir: Option<String>,
@@ -14,10 +15,16 @@ impl ExecOptions {
     pub fn new(command: Vec<String>) -> Self {
         Self {
             command,
+            env: Vec::new(),
             tty: false,
             user: None,
             working_dir: None,
         }
+    }
+
+    pub fn with_env(mut self, env: Vec<String>) -> Self {
+        self.env = env;
+        self
     }
 
     pub fn with_user(mut self, user: String) -> Self {

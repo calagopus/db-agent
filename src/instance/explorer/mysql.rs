@@ -4,6 +4,7 @@ use super::{
     TENANT_POOL_ACQUIRE_TIMEOUT, TENANT_POOL_IDLE_TIMEOUT, TENANT_POOL_MAX_CONNECTIONS, display,
     query_error, render_type,
 };
+use crate::instance::connection::QueryUser;
 use futures_util::StreamExt;
 use sqlx::{Column, Connection, Decode, Either, Executor, MySql, Row, TypeInfo, mysql::MySqlRow};
 use std::{collections::HashMap, path::Path};
@@ -14,7 +15,11 @@ pub(super) struct MysqlExplorer {
 }
 
 impl MysqlExplorer {
-    pub(super) fn create_pool(socket: &Path, database: &str) -> sqlx::Pool<MySql> {
+    pub(super) fn create_pool(
+        socket: &Path,
+        database: &str,
+        user: Option<&QueryUser>,
+    ) -> sqlx::Pool<MySql> {
         sqlx::pool::PoolOptions::new()
             .min_connections(0)
             .max_connections(TENANT_POOL_MAX_CONNECTIONS)
@@ -44,6 +49,7 @@ impl MysqlExplorer {
             .connect_lazy_with(super::super::connection::mariadb::connect_options(
                 socket,
                 Some(database),
+                user,
             ))
     }
 }

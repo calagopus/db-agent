@@ -22,6 +22,9 @@ mod post {
 
     #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
+        #[garde(skip)]
+        user: Option<uuid::Uuid>,
+
         #[garde(length(chars, min = 1, max = crate::instance::explorer::QUERY_MAX_LENGTH))]
         #[schema(min_length = 1, max_length = 65535)]
         query: String,
@@ -81,7 +84,13 @@ mod post {
         };
 
         let results = instance
-            .run_explorer_query(&database.name, &data.query, data.rows, data.read_only)
+            .run_explorer_query(
+                &database.name,
+                data.user,
+                &data.query,
+                data.rows,
+                data.read_only,
+            )
             .await?;
 
         ApiResponse::new_serialized(Response { results }).ok()

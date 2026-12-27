@@ -12,7 +12,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     sync::RwLock,
 };
 use tokio_util::sync::CancellationToken;
@@ -243,6 +243,49 @@ impl Drop for StagedBackup {
     }
 }
 
+struct ImportCleanup {
+    instance: Instance,
+    database: Option<String>,
+    lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl ImportCleanup {
+    fn run(&mut self) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
+        let lock = self.lock.take()?;
+        let instance = self.instance.clone();
+        let database = self.database.take();
+
+        Some(tokio::spawn(async move {
+            let _lock = lock;
+
+            let result = async {
+                if let Some(database) = &database {
+                    return instance.connection().await?.finish_import(database).await;
+                }
+
+                let socket = instance.get_control_socket_path().await;
+                let connection = connection::postgres::PostgresConnection::new(socket, None);
+                for database in instance.get_databases().await? {
+                    connection.demote_admin_definers(&database.name).await?;
+                }
+
+                Ok(())
+            }
+            .await;
+
+            result.inspect_err(|err| {
+                tracing::warn!(instance = %instance.uuid, "failed to clean up after an import: {err:#}");
+            })
+        }))
+    }
+}
+
+impl Drop for ImportCleanup {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
 fn duplicate_database_permission() -> anyhow::Error {
     crate::response::DisplayError::new("the same database appears twice in the permission list")
         .with_status(axum::http::StatusCode::BAD_REQUEST)
@@ -261,6 +304,7 @@ pub struct InnerInstance {
 
     power_lock: tokio::sync::Mutex<()>,
     permission_lock: tokio::sync::Mutex<()>,
+    import_lock: Arc<tokio::sync::Mutex<()>>,
     write_lock: tokio::sync::watch::Sender<Option<WriteLockReason>>,
 
     pub suspended: AtomicBool,
@@ -330,6 +374,7 @@ impl Instance {
                 backend_auth_error: RwLock::new(None),
                 power_lock: tokio::sync::Mutex::new(()),
                 permission_lock: tokio::sync::Mutex::new(()),
+                import_lock: Arc::new(tokio::sync::Mutex::new(())),
                 write_lock: tokio::sync::watch::Sender::new(None),
                 suspended,
                 operations: operations::OperationManager::new(websocket.clone()),
@@ -1387,7 +1432,9 @@ return table.concat(out)"#,
         let _guard = self.try_import_lock(lock)?;
         let _active = self.app_state.instance_manager.track_transfer();
 
-        self.import_inner(db, source_db, wipe, reader).await
+        let import_lock = self.queue_import(db).await;
+        self.import_inner(db, source_db, wipe, import_lock, reader)
+            .await
     }
 
     /// the guard has to outlive the import it was taken for
@@ -1415,11 +1462,21 @@ return table.concat(out)"#,
             .map(Some)
     }
 
+    async fn queue_import(&self, db: Option<&str>) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        match (self.data.read().await.database_type, db) {
+            (DatabaseType::Postgres, _) | (DatabaseType::Mariadb, Some(_)) => {}
+            _ => return None,
+        }
+
+        Some(self.import_lock.clone().lock_owned().await)
+    }
+
     async fn import_inner(
         &self,
         db: Option<&str>,
         source_db: Option<&str>,
         wipe: bool,
+        import_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
         reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
     ) -> anyhow::Result<()> {
         let database_type = self.data.read().await.database_type;
@@ -1441,10 +1498,32 @@ return table.concat(out)"#,
             _ => None,
         };
 
+        if import_lock.is_some() {
+            self.ensure_online("import a database").await?;
+        }
+        let mut cleanup = import_lock.map(|lock| ImportCleanup {
+            instance: self.clone(),
+            database: db.map(str::to_string),
+            lock: Some(lock),
+        });
+        let mut env = Vec::new();
+        if cleanup.is_some()
+            && let Some(db) = db
+        {
+            let password = crate::utils::generate_password();
+            self.connection()
+                .await?
+                .prepare_import(db, &password)
+                .await
+                .map_err(connection::query_error)?;
+            env.push(format!("PGPASSWORD={password}"));
+            env.push(format!("MYSQL_PWD={password}"));
+        }
+
         let data = self.data.read().await;
         let socket = data.control_socket();
 
-        let (wipe_command, command) = match database_type {
+        let (first_command, command) = match database_type {
             DatabaseType::Postgres => {
                 let dir =
                     crate::utils::shell_quote(socket.rsplit_once('/').map_or("", |(dir, _)| dir));
@@ -1452,16 +1531,27 @@ return table.concat(out)"#,
                     Some(db) => {
                         // a dump taken with --create or pg_dumpall carries \connect for its own
                         // db, which lands everything there instead of here. the COPY range keeps
-                        // the strips off row data, which can hold a line that reads like DDL
-                        let strip = r"sed '/^COPY .*FROM stdin;$/,/^\\\.$/!{ s/^\\connect .*$//; s/^\\c .*$//; s/^CREATE DATABASE .*;$//; s/^DROP DATABASE .*;$//; s/^ALTER DATABASE .*;$//; }' |";
+                        // the strips off row data, which can hold a line that reads like DDL.
+                        // owners and database comments need rights the import account lacks
+                        let strip = r#"sed -E '/^COPY .*FROM stdin;$/,/^\\\.$/!{ s/^\\(connect|c|restrict|unrestrict) .*$//; s/^(CREATE|DROP|ALTER) DATABASE .*;$//; s/^COMMENT ON (DATABASE .*|EXTENSION .*|SCHEMA public) IS (NULL|'\''.*'\'');$//; s/^ALTER [A-Z ]+ .* OWNER TO ("[^"]*"|[^ ";]+);$//; s/^ALTER DEFAULT PRIVILEGES FOR ROLE .* (GRANT|REVOKE) .*;$//; }'"#;
                         let base = format!(
-                            "psql -q -v ON_ERROR_STOP=1 -h {dir} -U postgres -d {}",
+                            "psql -X -q -v ON_ERROR_STOP=1 -h {dir} -U {} -d {}",
+                            connection::import_account(db),
                             crate::utils::shell_quote(db)
                         );
-                        let wipe = wipe.then(|| {
-                            format!("{base} -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;'")
-                        });
-                        (wipe, format!("{strip} {base} -o /dev/null"))
+                        // without \restrict a dump can run shell commands, which reach the
+                        // socket as the admin
+                        let restrict = format!(r"\restrict {}", uuid::Uuid::new_v4().simple());
+                        let role =
+                            format!("SET ROLE {};", connection::postgres::read_write_role(db));
+                        (
+                            Some(format!(
+                                "{base} -c 'SELECT 1' -o /dev/null && {{ {base} -c '{restrict}' 2>/dev/null || {{ echo 'the psql of this image cannot restrict dumps, update the postgres image' >&2; exit 1; }}; }}"
+                            )),
+                            format!(
+                                "{{ printf '%s\\n' '{restrict}' '{role}'; {strip}; }} | {base} -o /dev/null"
+                            ),
+                        )
                     }
                     // no ON_ERROR_STOP: pg_dumpall output recreates existing roles
                     None => (
@@ -1471,30 +1561,29 @@ return table.concat(out)"#,
                 }
             }
             DatabaseType::Mariadb => {
-                let strip = r"sed -e 's/DEFINER=`[^`]*`@`[^`]*`//g'";
-                let socket = crate::utils::shell_quote(socket);
+                let client = format!(
+                    "mariadb --socket={} --binary-mode --local-infile=0",
+                    crate::utils::shell_quote(socket)
+                );
                 match db {
                     Some(db) => {
                         // a dump taken with --databases carries CREATE DATABASE/USE for its own
                         // name, which as root lands every table there instead of here, and
                         // --add-drop-database drops that database first. the DELIMITER range keeps
-                        // the strips out of routine bodies, which are copied verbatim
-                        let redirect = r" -e '/^DELIMITER ;;$/,/^DELIMITER ;$/!{ s/^USE `[^`]*`;$//; s/^CREATE DATABASE .*;$//; s/^DROP DATABASE .*;$//; s|^/\*![0-9]* DROP DATABASE .*;$||; }'";
-                        let import = format!(
-                            "{strip}{redirect} | mariadb --socket={socket} -u root {}",
+                        // the strips out of routine bodies, which are copied verbatim. without a
+                        // DEFINER the import account becomes it, limited to this db
+                        let strip = r"sed -e '/^INSERT /!{ /^(/!s/DEFINER=`[^`'\'']*`@`[^`'\'']*`//g; }' -e '/^DELIMITER ;;$/,/^DELIMITER ;$/!{ s/^USE `[^`]*`;$//; s/^CREATE DATABASE .*;$//; s/^DROP DATABASE .*;$//; s|^/\*![0-9]* DROP DATABASE .*;$||; }'";
+                        let client = format!(
+                            "{client} -u {} {}",
+                            connection::import_account(db),
                             crate::utils::shell_quote(db)
                         );
-                        let wipe = wipe.then(|| {
-                            format!(
-                                "mariadb --socket={socket} -u root -e {}",
-                                crate::utils::shell_quote(&format!(
-                                    "DROP DATABASE IF EXISTS `{db}`; CREATE DATABASE `{db}`;"
-                                ))
-                            )
-                        });
-                        (wipe, import)
+                        (
+                            Some(format!("{client} -e 'SELECT 1'")),
+                            format!("{strip} | {client}"),
+                        )
                     }
-                    None => (None, format!("{strip} | mariadb --socket={socket} -u root")),
+                    None => (None, format!("{client} -u root")),
                 }
             }
             DatabaseType::Mongodb => {
@@ -1538,22 +1627,21 @@ return table.concat(out)"#,
         let user = format!("{}:{}", data.image_uid, data.image_gid);
         drop(data);
 
-        // --drop only drops the collections the archive carries, stale ones would survive
-        if wipe
-            && database_type == DatabaseType::Mongodb
-            && let Some(db) = db
-        {
-            self.connection().await?.delete_database(db).await?;
+        // a source that fails before sending anything must not cost the current data
+        let mut reader = tokio::io::BufReader::new(reader);
+        if wipe && reader.fill_buf().await?.is_empty() {
+            return Err(crate::response::DisplayError::new("the dump is empty").into());
         }
 
-        if let Some(wipe_command) = wipe_command {
+        if let Some(first_command) = first_command {
             let mut stream = self
                 .exec(
                     executor::ExecOptions::new(vec![
                         "sh".to_string(),
                         "-c".to_string(),
-                        wipe_command,
+                        first_command,
                     ])
+                    .with_env(env.clone())
                     .with_user(user.clone()),
                 )
                 .await?;
@@ -1563,18 +1651,30 @@ return table.concat(out)"#,
             }
         }
 
+        // mongorestore --drop only drops the collections the archive carries, stale ones would survive
+        if wipe
+            && matches!(
+                database_type,
+                DatabaseType::Postgres | DatabaseType::Mariadb | DatabaseType::Mongodb
+            )
+            && let Some(db) = db
+        {
+            self.connection().await?.wipe_database(db).await?;
+        }
+
         let executor::ExecStream {
             mut output,
             mut stdin,
         } = self
             .exec(
                 executor::ExecOptions::new(vec!["sh".to_string(), "-c".to_string(), command])
+                    .with_env(env)
                     .with_user(user),
             )
             .await?;
 
         let write = async {
-            let copied = tokio::io::copy(reader, &mut stdin).await;
+            let copied = tokio::io::copy(&mut reader, &mut stdin).await;
             let shutdown = stdin.shutdown().await;
             copied?;
             shutdown?;
@@ -1624,6 +1724,14 @@ return table.concat(out)"#,
                 connection.restore(target, &staged.file).await
             }
             _ => result,
+        };
+
+        let result = match cleanup.as_mut().and_then(ImportCleanup::run) {
+            Some(cleaned) => {
+                let cleaned = cleaned.await?;
+                result.and(cleaned)
+            }
+            None => result,
         };
 
         if wipe

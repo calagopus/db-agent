@@ -14,7 +14,7 @@ pub struct MongodbConnection {
 }
 
 impl MongodbConnection {
-    pub fn new(socket: PathBuf, root_password: Option<&str>) -> anyhow::Result<Self> {
+    pub fn new(socket: PathBuf, credential: Option<(&str, &str)>) -> anyhow::Result<Self> {
         let socket = SocketLink::open(&socket)?;
         let options = mongodb::options::ClientOptions::builder()
             .hosts(vec![mongodb::options::ServerAddress::Unix {
@@ -22,9 +22,9 @@ impl MongodbConnection {
             }])
             .direct_connection(true)
             .server_selection_timeout(std::time::Duration::from_secs(5))
-            .credential(root_password.map(|password| {
+            .credential(credential.map(|(username, password)| {
                 mongodb::options::Credential::builder()
-                    .username(ROOT_USERNAME.to_string())
+                    .username(username.to_string())
                     .password(password.to_string())
                     .source(ADMIN_DATABASE.to_string())
                     .build()

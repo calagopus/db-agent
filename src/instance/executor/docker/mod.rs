@@ -1534,6 +1534,7 @@ impl super::ProcessHandle for DockerProcessHandle {
                     attach_stderr: Some(true),
                     tty: Some(options.tty),
                     cmd: Some(options.command),
+                    env: Some(options.env),
                     user: options.user,
                     working_dir: options.working_dir,
                     ..Default::default()

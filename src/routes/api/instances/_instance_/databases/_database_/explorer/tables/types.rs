@@ -3,13 +3,18 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 mod get {
     use crate::{
-        Path,
+        Path, Query,
         response::{ApiResponse, ApiResponseResult},
         routes::{ApiError, api::instances::_instance_::GetInstance},
     };
     use axum::http::StatusCode;
-    use serde::Serialize;
+    use serde::{Deserialize, Serialize};
     use utoipa::ToSchema;
+
+    #[derive(ToSchema, Deserialize)]
+    pub struct Params {
+        user: Option<uuid::Uuid>,
+    }
 
     #[derive(ToSchema, Serialize)]
     struct Response {
@@ -32,10 +37,15 @@ mod get {
             description = "The database uuid",
             example = "123e4567-e89b-12d3-a456-426614174000",
         ),
+        (
+            "user" = Option<uuid::Uuid>, Query,
+            description = "The uuid of the user to connect as, the admin if omitted",
+        ),
     ))]
     pub async fn route(
         instance: GetInstance,
         Path((_instance, database_id)): Path<(uuid::Uuid, uuid::Uuid)>,
+        Query(params): Query<Params>,
     ) -> ApiResponseResult {
         let database = match instance.get_database(database_id).await? {
             Some(database) => database,
@@ -46,7 +56,9 @@ mod get {
             }
         };
 
-        let types = instance.explorer_column_types(&database.name).await?;
+        let types = instance
+            .explorer_column_types(&database.name, params.user)
+            .await?;
 
         ApiResponse::new_serialized(Response { types }).ok()
     }

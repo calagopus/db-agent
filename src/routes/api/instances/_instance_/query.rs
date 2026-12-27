@@ -14,6 +14,8 @@ mod post {
 
     #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
+        #[garde(skip)]
+        user: Option<uuid::Uuid>,
         #[garde(inner(custom(crate::instance::validate_database_name)))]
         db: Option<String>,
         #[garde(skip)]
@@ -50,7 +52,7 @@ mod post {
         instance.ensure_unlocked("run a query")?;
 
         let result = instance
-            .connection()
+            .connection_as(data.user)
             .await?
             .query(data.db.as_deref(), &data.query)
             .await

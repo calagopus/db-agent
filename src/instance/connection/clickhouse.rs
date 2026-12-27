@@ -61,25 +61,22 @@ struct Summary {
 
 pub struct ClickhouseConnection {
     client: reqwest::Client,
-    user: &'static str,
+    user: String,
     password: String,
     _socket: SocketLink,
 }
 
 impl ClickhouseConnection {
-    pub fn new(socket: PathBuf, root_password: Option<&str>) -> anyhow::Result<Self> {
+    pub fn new(socket: PathBuf, credential: Option<(&str, &str)>) -> anyhow::Result<Self> {
         let socket = SocketLink::open(&socket)?;
+        let (user, password) = credential.unwrap_or(("default", ""));
 
         Ok(Self {
             client: reqwest::Client::builder()
                 .unix_socket(socket.path())
                 .build()?,
-            user: if root_password.is_some() {
-                ROOT_USERNAME
-            } else {
-                "default"
-            },
-            password: root_password.unwrap_or_default().to_string(),
+            user: user.to_string(),
+            password: password.to_string(),
             _socket: socket,
         })
     }
@@ -89,7 +86,7 @@ impl ClickhouseConnection {
         let response = self
             .client
             .post(url)
-            .header("X-ClickHouse-User", self.user)
+            .header("X-ClickHouse-User", &self.user)
             .header("X-ClickHouse-Key", &self.password)
             .body(query.to_string())
             .send()

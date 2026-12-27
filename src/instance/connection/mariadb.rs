@@ -1,6 +1,6 @@
 use super::{
     super::{DatabasePermission, identifier::UserIdentifier, socket::PinnedSocket},
-    DatabaseConnection, QueryResult,
+    DatabaseConnection, QueryResult, QueryUser, import_account,
 };
 use futures_util::StreamExt;
 use sqlx::{
@@ -15,10 +15,18 @@ const ER_NONEXISTING_GRANT: u16 = 1141;
 const READ_ONLY_PRIVILEGES: &str =
     "SELECT, SHOW VIEW, EXECUTE, CREATE TEMPORARY TABLES, LOCK TABLES";
 
-pub fn connect_options(socket: &Path, database: Option<&str>) -> MySqlConnectOptions {
-    let options = MySqlConnectOptions::new()
-        .socket(socket)
-        .username(ADMIN_USER);
+pub fn connect_options(
+    socket: &Path,
+    database: Option<&str>,
+    user: Option<&QueryUser>,
+) -> MySqlConnectOptions {
+    let options = MySqlConnectOptions::new().socket(socket);
+    let options = match user {
+        Some(user) => options
+            .username(&user.identifier.to_string())
+            .password(&user.password),
+        None => options.username(ADMIN_USER),
+    };
 
     match database {
         Some(database) => options.database(database),
@@ -74,17 +82,23 @@ fn row_values(row: &MySqlRow) -> Vec<serde_json::Value> {
 
 pub struct MariadbConnection {
     socket: PathBuf,
+    user: Option<QueryUser>,
 }
 
 impl MariadbConnection {
-    pub fn new(socket: PathBuf) -> Self {
-        Self { socket }
+    pub fn new(socket: PathBuf, user: Option<QueryUser>) -> Self {
+        Self { socket, user }
     }
 
     async fn conn(&self, database: Option<&str>) -> anyhow::Result<MySqlConnection> {
         let socket = PinnedSocket::open(&self.socket)?;
 
-        Ok(MySqlConnection::connect_with(&connect_options(&socket.path(), database)).await?)
+        Ok(MySqlConnection::connect_with(&connect_options(
+            &socket.path(),
+            database,
+            self.user.as_ref(),
+        ))
+        .await?)
     }
 
     async fn execute(&self, sql: String) -> anyhow::Result<()> {
@@ -176,8 +190,70 @@ impl DatabaseConnection for MariadbConnection {
     }
 
     async fn delete_database(&self, name: &str) -> anyhow::Result<()> {
-        self.execute(format!("DROP DATABASE IF EXISTS {}", quote_ident(name)))
-            .await
+        self.execute(format!(
+            "DROP DATABASE IF EXISTS {}; DROP USER IF EXISTS {}@'localhost'",
+            quote_ident(name),
+            quote_literal(&import_account(name))
+        ))
+        .await
+    }
+
+    async fn wipe_database(&self, name: &str) -> anyhow::Result<()> {
+        let name = quote_ident(name);
+
+        self.execute(format!(
+            "DROP DATABASE IF EXISTS {name}; CREATE DATABASE {name}"
+        ))
+        .await
+    }
+
+    /// the account outlives the import as the definer of the restored views and triggers
+    async fn prepare_import(&self, name: &str, password: &str) -> anyhow::Result<()> {
+        let account = quote_literal(&import_account(name));
+        let password = quote_literal(password);
+
+        self.execute(format!(
+            "CREATE USER IF NOT EXISTS {account}@'localhost' IDENTIFIED BY {password};
+             ALTER USER {account}@'localhost' IDENTIFIED BY {password} ACCOUNT UNLOCK;
+             GRANT ALL PRIVILEGES ON {}.* TO {account}@'localhost'",
+            quote_ident(name)
+        ))
+        .await
+    }
+
+    async fn finish_import(&self, name: &str) -> anyhow::Result<()> {
+        let account = import_account(name);
+
+        self.execute(format!(
+            "ALTER USER {account}@'localhost' ACCOUNT LOCK; KILL USER {account}@'localhost'",
+            account = quote_literal(&account)
+        ))
+        .await?;
+
+        // read only users may execute routines, which would run with the account's write access
+        let mut conn = self.conn(None).await?;
+        let routines: Vec<(String, String)> = sqlx::query_as(
+            "SELECT CAST(ROUTINE_TYPE AS CHAR), CAST(ROUTINE_NAME AS CHAR)
+             FROM information_schema.ROUTINES
+             WHERE ROUTINE_SCHEMA = ? AND DEFINER = ? AND SECURITY_TYPE = 'DEFINER'
+               AND ROUTINE_TYPE IN ('PROCEDURE', 'FUNCTION')",
+        )
+        .bind(name)
+        .bind(format!("{account}@localhost"))
+        .fetch_all(&mut conn)
+        .await?;
+        let _ = conn.close().await;
+
+        for (kind, routine) in routines {
+            self.execute(format!(
+                "ALTER {kind} {}.{} SQL SECURITY INVOKER",
+                quote_ident(name),
+                quote_ident(&routine)
+            ))
+            .await?;
+        }
+
+        Ok(())
     }
 
     async fn get_size(&self, name: &str) -> anyhow::Result<i64> {

@@ -14,6 +14,9 @@ mod post {
 
     #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
+        #[garde(skip)]
+        user: Option<uuid::Uuid>,
+
         #[garde(inner(length(chars, min = 1, max = 255)))]
         #[schema(min_length = 1, max_length = 255)]
         schema: Option<String>,
@@ -73,6 +76,7 @@ mod post {
         let affected = instance
             .mutate_explorer_rows(
                 &database.name,
+                data.user,
                 data.schema.as_deref(),
                 &data.table,
                 crate::instance::explorer::RowOperation::Update(&data.rows),

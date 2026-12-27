@@ -4,10 +4,11 @@ use super::{
     TENANT_POOL_ACQUIRE_TIMEOUT, TENANT_POOL_IDLE_TIMEOUT, TENANT_POOL_MAX_CONNECTIONS, display,
     query_error, render_type,
 };
+use crate::instance::connection::QueryUser;
 use futures_util::StreamExt;
 use sqlx::{
     Column, Connection, Either, Executor, Row, TypeInfo, ValueRef,
-    postgres::{PgConnection, PgRow},
+    postgres::{PgConnection, PgRow, types::Oid},
 };
 use std::{collections::HashMap, path::Path};
 
@@ -16,7 +17,11 @@ pub(super) struct PostgresExplorer {
 }
 
 impl PostgresExplorer {
-    pub(super) fn create_pool(socket: &Path, database: &str) -> sqlx::Pool<sqlx::Postgres> {
+    pub(super) fn create_pool(
+        socket: &Path,
+        database: &str,
+        user: Option<&QueryUser>,
+    ) -> sqlx::Pool<sqlx::Postgres> {
         sqlx::pool::PoolOptions::new()
             .min_connections(0)
             .max_connections(TENANT_POOL_MAX_CONNECTIONS)
@@ -34,8 +39,18 @@ impl PostgresExplorer {
                 })
             })
             .connect_lazy_with(super::super::connection::postgres::connect_options(
-                socket, database,
+                socket, database, user,
             ))
+    }
+
+    /// functions and operators a tenant put in public outrank the builtin ones they match better
+    async fn catalog(&mut self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
+        let mut transaction = self.connection.begin().await?;
+        transaction
+            .execute("SET LOCAL search_path = pg_catalog")
+            .await?;
+
+        Ok(transaction)
     }
 }
 
@@ -115,9 +130,9 @@ async fn resolve_postgres_type_names(
     }
 
     let rows = match sqlx::query_as::<_, (i64, String)>(
-        "SELECT oid::int8, oid::regtype::text FROM pg_type WHERE oid = ANY($1)",
+        "SELECT oid::int8, oid::regtype::text FROM pg_catalog.pg_type WHERE oid = ANY($1)",
     )
-    .bind(oids.iter().map(|oid| *oid as i64).collect::<Vec<_>>())
+    .bind(oids.into_iter().map(Oid).collect::<Vec<_>>())
     .fetch_all(&mut *connection)
     .await
     {
@@ -334,9 +349,10 @@ impl ExplorerConnection for PostgresExplorer {
     }
 
     async fn schema_tables(&mut self) -> Result<DatabaseSchema, anyhow::Error> {
+        let mut catalog = self.catalog().await?;
         let rows = sqlx::query(POSTGRES_TABLES)
             .bind(SCHEMA_MAX_TABLES as i64 + 1)
-            .fetch_all(&mut *self.connection)
+            .fetch_all(&mut *catalog)
             .await?;
 
         let truncated = rows.len() > SCHEMA_MAX_TABLES;
@@ -364,8 +380,9 @@ impl ExplorerConnection for PostgresExplorer {
         let columns = sqlx::query(POSTGRES_COLUMNS)
             .bind(last.0.as_str())
             .bind(last.1.as_str())
-            .fetch_all(&mut *self.connection)
+            .fetch_all(&mut *catalog)
             .await?;
+        catalog.rollback().await?;
 
         let mut index: HashMap<(String, String), usize> = HashMap::with_capacity(tables.len());
         for (at, table) in tables.iter().enumerate() {
@@ -396,11 +413,13 @@ impl ExplorerConnection for PostgresExplorer {
         schema: Option<&str>,
         table: &str,
     ) -> Result<Vec<SchemaColumn>, anyhow::Error> {
+        let mut catalog = self.catalog().await?;
         let rows = sqlx::query(POSTGRES_TABLE_COLUMNS)
             .bind(schema.unwrap_or("public"))
             .bind(table)
-            .fetch_all(&mut *self.connection)
+            .fetch_all(&mut *catalog)
             .await?;
+        catalog.rollback().await?;
         let columns = rows
             .iter()
             .map(postgres_column)
@@ -410,10 +429,12 @@ impl ExplorerConnection for PostgresExplorer {
     }
 
     async fn column_types(&mut self) -> Result<Vec<String>, anyhow::Error> {
+        let mut catalog = self.catalog().await?;
         let user_types: Vec<String> = sqlx::query_scalar(POSTGRES_USER_TYPES)
-            .fetch_all(&mut *self.connection)
+            .fetch_all(&mut *catalog)
             .await
             .map_err(query_error)?;
+        catalog.rollback().await?;
 
         let mut types: Vec<String> = POSTGRES_TYPES.iter().map(ToString::to_string).collect();
         types.extend(user_types);
@@ -437,7 +458,7 @@ impl ExplorerConnection for PostgresExplorer {
         let sql = format!(
             "SELECT {}",
             (1..=values.len())
-                .map(|index| format!("quote_literal(${index})"))
+                .map(|index| format!("pg_catalog.quote_literal(${index})"))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
