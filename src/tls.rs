@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::OnceCell,
 };
@@ -28,6 +28,9 @@ pub const API_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PLAINTEXT_DRAIN_LIMIT: u64 = 1024 * 1024;
+const PLAINTEXT_BODY: &str =
+    r#"{"error":"this port only accepts https, but the request was sent over http"}"#;
 
 static KTLS_CIPHERS: OnceCell<Option<Arc<CompatibleCiphers>>> = OnceCell::const_new();
 
@@ -198,15 +201,43 @@ impl<S: Send + 'static> Accept<TcpStream, S> for ReloadableAcceptor {
     type Service = S;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
-    fn accept(&self, tcp: TcpStream, service: S) -> Self::Future {
+    fn accept(&self, mut tcp: TcpStream, service: S) -> Self::Future {
         let acceptor = self.clone();
 
         Box::pin(async move {
-            let stream = ReloadableAcceptor::accept(&acceptor, tcp)
-                .await
-                .inspect_err(|err| {
-                    tracing::debug!("failed to accept https connection: {:#?}", err)
-                })?;
+            let stream = async move {
+                let mut first = [0];
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, tcp.peek(&mut first))
+                    .await
+                    .map_err(timed_out)??;
+
+                if matches!(first, [b'A'..=b'Z']) {
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+                        let response = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PLAINTEXT_BODY}",
+                            PLAINTEXT_BODY.len()
+                        );
+                        tcp.write_all(response.as_bytes()).await?;
+                        tcp.shutdown().await?;
+
+                        tokio::io::copy(
+                            &mut tcp.take(PLAINTEXT_DRAIN_LIMIT),
+                            &mut tokio::io::sink(),
+                        )
+                        .await
+                    })
+                    .await??;
+
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "plaintext http request on https listener",
+                    ));
+                }
+
+                ReloadableAcceptor::accept(&acceptor, tcp).await
+            }
+            .await
+            .inspect_err(|err| tracing::debug!("failed to accept https connection: {:#?}", err))?;
 
             Ok((stream, service))
         })
@@ -332,9 +363,10 @@ impl AsyncWrite for MaybeKtlsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
+    use tokio::net::TcpListener;
+    use tokio_rustls::{
+        TlsConnector,
+        rustls::{ClientConfig, RootCertStore, server::ResolvesServerCertUsingSni},
     };
 
     const DRAINED: &[u8] = b"0123456789abcde";
@@ -381,5 +413,108 @@ mod tests {
         let mut out = vec![0; expected().len()];
         stream.read_exact(&mut out).await.expect("read_exact");
         assert_eq!(out, expected());
+    }
+
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+
+        (client, server)
+    }
+
+    fn acceptor_without_cert() -> ReloadableAcceptor {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(ResolvesServerCertUsingSni::new()));
+
+        ReloadableAcceptor {
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            ciphers: None,
+            alpn: API_ALPN,
+        }
+    }
+
+    // ReloadableAcceptor
+
+    #[tokio::test]
+    async fn tls_client_hello_is_not_consumed() {
+        let (client, server) = socket_pair().await;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        let name = "localhost".try_into().expect("server name");
+
+        let acceptor = acceptor_without_cert();
+        let (accepted, _) = tokio::join!(
+            Accept::accept(&acceptor, server, ()),
+            connector.connect(name, client)
+        );
+
+        // a parsed hello fails on the missing certificate, a truncated one as an invalid message
+        let err = accepted.err().expect("no certificate");
+        let err = err
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<rustls::Error>())
+            .expect("rustls error");
+        assert!(!matches!(err, rustls::Error::InvalidMessage(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn plaintext_request_with_unread_body_gets_a_readable_error() {
+        let (mut client, server) = socket_pair().await;
+        let length = PLAINTEXT_DRAIN_LIMIT as usize / 2;
+        let mut request =
+            format!("POST /api HTTP/1.1\r\nHost: node:8080\r\nContent-Length: {length}\r\n\r\n")
+                .into_bytes();
+        request.resize(request.len() + length, b'a');
+
+        let exchange = async move {
+            client.write_all(&request).await.expect("write request");
+            let mut response = String::new();
+            client
+                .read_to_string(&mut response)
+                .await
+                .expect("read response");
+
+            response
+        };
+        let acceptor = acceptor_without_cert();
+        let (accepted, response) = tokio::join!(Accept::accept(&acceptor, server, ()), exchange);
+        assert!(accepted.is_err());
+
+        let (head, body) = response.split_once("\r\n\r\n").expect("complete head");
+        assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+        assert!(
+            head.contains(&format!("Content-Length: {}", body.len())),
+            "{head}"
+        );
+        let body: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert!(body.get("error").is_some_and(|error| error.is_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_clients_are_dropped() {
+        for sent in ["", "GET / HTTP/1.1\r\n"] {
+            let (mut client, server) = socket_pair().await;
+            client.write_all(sent.as_bytes()).await.expect("write");
+
+            let accepted = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT * 10,
+                Accept::accept(&acceptor_without_cert(), server, ()),
+            )
+            .await
+            .expect("accept gave up");
+
+            assert!(accepted.is_err(), "{sent:?}");
+        }
     }
 }
